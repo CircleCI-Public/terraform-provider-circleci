@@ -10,7 +10,7 @@ x_values:
 
 orbs:
   go: circleci/go@3.0.3
-  terraform: circleci/terraform@3.7.0
+  terraform: circleci/terraform@4.0.0
 
 commands:
   store_results:
