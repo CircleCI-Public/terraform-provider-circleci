@@ -124,6 +124,8 @@ func TestAccProjectResourceOSS(t *testing.T) {
 			},
 			// oss is the only setting the configuration still names, so the
 			// value CircleCI holds for the one it dropped has to survive.
+			// CircleCI can change forks_receive_secret_env_vars when oss
+			// changes, so the plan must not promise its old value.
 			{
 				Config: testAccProjectResourceSettingsConfig(host, orgID, "oss-project", `
   oss = false`),
@@ -132,6 +134,10 @@ func TestAccProjectResourceOSS(t *testing.T) {
 						plancheck.ExpectResourceAction(
 							"circleci_project.test_project",
 							plancheck.ResourceActionUpdate,
+						),
+						plancheck.ExpectUnknownValue(
+							"circleci_project.test_project",
+							tfjsonpath.New("forks_receive_secret_env_vars"),
 						),
 					},
 				},
@@ -450,4 +456,148 @@ resource "circleci_context_restriction" "test_restriction" {
   value      = circleci_project.test_project.id
 }
 `, host, fakeProjectToken, name, orgID, autoCancel)
+}
+
+// TestAccProjectResourceUpdateKeepsOmittedSettings covers an in-place change
+// to one setting on a configuration that leaves the others out. The settings
+// it omits keep their state values in the plan instead of showing as
+// (known after apply), and the update writes only the setting that changed.
+func TestAccProjectResourceUpdateKeepsOmittedSettings(t *testing.T) {
+	fc := fakecircle.New(fakeProjectToken)
+	srv := httptest.NewServer(fc)
+	t.Cleanup(srv.Close)
+
+	org, err := fc.AddOrg(fakecircle.NewOrg{
+		Type: fakecircle.TypeCircleCI,
+		Name: "omitted settings org",
+	})
+	assert.NilError(t, err)
+
+	host := srv.URL + "/api/v2"
+	orgID := org.ID.String()
+	const projectAddr = "circleci_project.test_project"
+
+	omitted := []string{
+		"build_fork_prs",
+		"disable_ssh",
+		"forks_receive_secret_env_vars",
+		"oss",
+		"set_github_status",
+		"setup_workflows",
+		"write_settings_requires_admin",
+	}
+	planChecks := []plancheck.PlanCheck{
+		plancheck.ExpectResourceAction(projectAddr, plancheck.ResourceActionUpdate),
+	}
+	for _, name := range omitted {
+		planChecks = append(planChecks, plancheck.ExpectKnownValue(
+			projectAddr,
+			tfjsonpath.New(name),
+			knownvalue.NotNull(),
+		))
+	}
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccProjectResourceSettingsConfig(host, orgID, "omitted-project", `
+  auto_cancel_builds = true`),
+			},
+			{
+				Config: testAccProjectResourceSettingsConfig(host, orgID, "omitted-project", `
+  auto_cancel_builds = false`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: planChecks,
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(projectAddr, tfjsonpath.New("auto_cancel_builds"), knownvalue.Bool(false)),
+				},
+			},
+			{
+				Config: testAccProjectResourceSettingsConfig(host, orgID, "omitted-project", `
+  auto_cancel_builds = false`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+		},
+	})
+
+	t.Run("the update writes only the setting the configuration changed", func(t *testing.T) {
+		requests := fc.SettingsRequests()
+		assert.Assert(t, cmp.Len(requests, 2))
+		assert.Check(t, cmp.DeepEqual(requests[1], map[string]any{
+			"autocancel_builds": false,
+		}))
+	})
+
+	t.Run("the oss feature flag is never written", func(t *testing.T) {
+		writes := fc.OSSWrites()
+		assert.Check(t, cmp.Equal(writes, 0))
+	})
+}
+
+// TestAccProjectResourceUnknownOSSKeepsForksUnknown covers oss taken from a
+// value Terraform only knows at apply. It may change oss, so an omitted
+// forks_receive_secret_env_vars must stay unknown in the plan.
+func TestAccProjectResourceUnknownOSSKeepsForksUnknown(t *testing.T) {
+	fc := fakecircle.New(fakeProjectToken)
+	srv := httptest.NewServer(fc)
+	t.Cleanup(srv.Close)
+
+	org, err := fc.AddOrg(fakecircle.NewOrg{
+		Type: fakecircle.TypeCircleCI,
+		Name: "unknown oss org",
+	})
+	assert.NilError(t, err)
+
+	host := srv.URL + "/api/v2"
+	orgID := org.ID.String()
+	const projectAddr = "circleci_project.test_project"
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccProjectUnknownOSSConfig(host, orgID, "unknown-oss-project", "first"),
+			},
+			{
+				// Changing the input replaces terraform_data, so its output,
+				// and with it oss, is unknown until apply.
+				Config: testAccProjectUnknownOSSConfig(host, orgID, "unknown-oss-project", "second"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(projectAddr, plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue(projectAddr, tfjsonpath.New("oss")),
+						plancheck.ExpectUnknownValue(projectAddr, tfjsonpath.New("forks_receive_secret_env_vars")),
+						plancheck.ExpectKnownValue(projectAddr, tfjsonpath.New("disable_ssh"), knownvalue.NotNull()),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(projectAddr, tfjsonpath.New("oss"), knownvalue.Bool(false)),
+				},
+			},
+		},
+	})
+}
+
+func testAccProjectUnknownOSSConfig(host, orgID, name, trigger string) string {
+	return fmt.Sprintf(`
+provider "circleci" {
+  host = %[1]q
+  key  = %[2]q
+}
+
+resource "terraform_data" "oss" {
+  input            = false
+  triggers_replace = [%[5]q]
+}
+
+resource "circleci_project" "test_project" {
+  name            = %[3]q
+  organization_id = %[4]q
+  oss             = terraform_data.oss.output
+}
+`, host, fakeProjectToken, name, orgID, trigger)
 }
