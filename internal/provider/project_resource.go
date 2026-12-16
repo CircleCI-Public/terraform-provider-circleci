@@ -25,6 +25,7 @@ var (
 	_ resource.Resource                = &projectResource{}
 	_ resource.ResourceWithConfigure   = &projectResource{}
 	_ resource.ResourceWithImportState = &projectResource{}
+	_ resource.ResourceWithModifyPlan  = &projectResource{}
 )
 
 // projectResourceModel maps the output schema.
@@ -382,35 +383,39 @@ func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, re
 
 // Update updates the resource and sets the updated Terraform state on success.
 func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan projectResourceModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
 	var state projectResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// ModifyPlan carries the state value into the plan for every setting the
+	// configuration omits, so the plan is not where "was this set?" can be
+	// read from. Only the configuration says what the practitioner manages.
+	var config projectResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	var prOnlybranchOverrides []string
-	if !plan.PROnlyBranchOverrides.IsNull() && !plan.PROnlyBranchOverrides.IsUnknown() {
-		resp.Diagnostics.Append(plan.PROnlyBranchOverrides.ElementsAs(ctx, &prOnlybranchOverrides, false)...)
+	if !config.PROnlyBranchOverrides.IsNull() && !config.PROnlyBranchOverrides.IsUnknown() {
+		resp.Diagnostics.Append(config.PROnlyBranchOverrides.ElementsAs(ctx, &prOnlybranchOverrides, false)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
 	}
-	// Omit unknown values. ValueBoolPointer turns unknown into false, so an
-	// update that only changes oss would otherwise disable every unset toggle.
+	// Omit unset and unknown values. ValueBoolPointer turns unknown into false,
+	// so an update that only changes oss would otherwise disable every unset
+	// toggle.
 	advanceSettings := project.AdvanceSettings{
-		AutocancelBuilds:           optionalBool(plan.AutoCancelBuilds),
-		BuildForkPrs:               optionalBool(plan.BuildForkPrs),
-		DisableSSH:                 optionalBool(plan.DisableSSH),
-		ForksReceiveSecretEnvVars:  optionalBool(plan.ForksReceiveSecretEnvVars),
-		OSS:                        optionalBool(plan.OSS),
-		SetGithubStatus:            optionalBool(plan.SetGithubStatus),
-		SetupWorkflows:             optionalBool(plan.SetupWorkflows),
-		WriteSettingsRequiresAdmin: optionalBool(plan.WriteSettingsRequiresAdmin),
+		AutocancelBuilds:           optionalBool(config.AutoCancelBuilds),
+		BuildForkPrs:               optionalBool(config.BuildForkPrs),
+		DisableSSH:                 optionalBool(config.DisableSSH),
+		ForksReceiveSecretEnvVars:  optionalBool(config.ForksReceiveSecretEnvVars),
+		OSS:                        optionalBool(config.OSS),
+		SetGithubStatus:            optionalBool(config.SetGithubStatus),
+		SetupWorkflows:             optionalBool(config.SetupWorkflows),
+		WriteSettingsRequiresAdmin: optionalBool(config.WriteSettingsRequiresAdmin),
 		PROnlyBranchOverrides:      prOnlybranchOverrides,
 	}
 	slug := strings.Split(state.Slug.ValueString(), "/")
@@ -426,7 +431,7 @@ func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
-	if ossEnableIgnored(plan.OSS, updatedProject.Advanced.OSS) {
+	if ossEnableIgnored(config.OSS, updatedProject.Advanced.OSS) {
 		resp.Diagnostics.AddError(
 			"CircleCI did not enable open source builds",
 			"Setting oss to true only takes effect when the project's repository is open source. CircleCI left oss disabled.",
@@ -453,6 +458,58 @@ func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+// ModifyPlan keeps the advanced settings the configuration omits at their
+// state values on an in-place update.
+//
+// They are Optional and Computed, so the framework plans every one the
+// configuration leaves out as unknown whenever anything else on the project
+// changes. That is how `oss = false -> (known after apply)` appeared on every
+// settings diff once oss became an attribute: configurations written before
+// it existed never name it. The provider does not write an omitted setting,
+// so CircleCI keeps its value and the state value is the right plan.
+//
+// The exception is forks_receive_secret_env_vars while oss changes: CircleCI
+// can change it as a side effect, so when the configuration leaves it out it
+// stays unknown rather than being promised a value the apply may not return.
+func (r *projectResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	// Create and destroy have no prior settings to carry over.
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+
+	var config, plan, state projectResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// An unknown oss may turn out to differ from state, so it counts as a change.
+	ossChanges := config.OSS.IsUnknown() || (!config.OSS.IsNull() && !config.OSS.Equal(state.OSS))
+
+	keepBool := func(cfg types.Bool, planned *types.Bool, prior types.Bool) {
+		if cfg.IsNull() && planned.IsUnknown() && !prior.IsNull() {
+			*planned = prior
+		}
+	}
+	keepBool(config.AutoCancelBuilds, &plan.AutoCancelBuilds, state.AutoCancelBuilds)
+	keepBool(config.BuildForkPrs, &plan.BuildForkPrs, state.BuildForkPrs)
+	keepBool(config.DisableSSH, &plan.DisableSSH, state.DisableSSH)
+	keepBool(config.OSS, &plan.OSS, state.OSS)
+	keepBool(config.SetGithubStatus, &plan.SetGithubStatus, state.SetGithubStatus)
+	keepBool(config.SetupWorkflows, &plan.SetupWorkflows, state.SetupWorkflows)
+	keepBool(config.WriteSettingsRequiresAdmin, &plan.WriteSettingsRequiresAdmin, state.WriteSettingsRequiresAdmin)
+	if !ossChanges {
+		keepBool(config.ForksReceiveSecretEnvVars, &plan.ForksReceiveSecretEnvVars, state.ForksReceiveSecretEnvVars)
+	}
+	if config.PROnlyBranchOverrides.IsNull() && plan.PROnlyBranchOverrides.IsUnknown() && !state.PROnlyBranchOverrides.IsNull() {
+		plan.PROnlyBranchOverrides = state.PROnlyBranchOverrides
+	}
+
+	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 }
 
 // Delete deletes the resource and removes the Terraform state on success.
